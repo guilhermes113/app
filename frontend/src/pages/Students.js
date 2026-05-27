@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import Layout from '../components/Layout';
 import api from '../utils/api';
 import { Plus, Trash } from '@phosphor-icons/react';
 import { toast } from 'sonner';
 
 const Students = () => {
+  const navigate = useNavigate();
   const [students, setStudents] = useState([]);
   const [loading, setLoading] = useState(true);
   const [showModal, setShowModal] = useState(false);
@@ -94,15 +96,16 @@ const Students = () => {
                 <tr
                   key={student.id}
                   data-testid={`student-row-${student.id}`}
-                  className="transition-colors duration-200"
+                  className="transition-colors duration-200 cursor-pointer"
                   style={{ borderBottom: '1px solid rgba(255, 255, 255, 0.05)' }}
                   onMouseEnter={(e) => e.currentTarget.style.background = 'rgba(255, 255, 255, 0.03)'}
                   onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
+                  onClick={() => navigate(`/students/${student.id}`)}
                 >
-                  <td className="p-4" style={{ color: '#F4F0FA' }}>{student.name}</td>
+                  <td className="p-4 font-medium" style={{ color: '#FFB800' }}>{student.name}</td>
                   <td className="p-4" style={{ color: '#A291B5' }}>{student.email || '-'}</td>
                   <td className="p-4" style={{ color: '#A291B5' }}>{student.phone || '-'}</td>
-                  <td className="p-4 text-right">
+                  <td className="p-4 text-right" onClick={(e) => e.stopPropagation()}>
                     <button
                       onClick={() => handleDelete(student.id)}
                       data-testid={`delete-student-${student.id}`}

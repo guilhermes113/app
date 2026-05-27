@@ -10,6 +10,7 @@ import Students from './pages/Students';
 import Classes from './pages/Classes';
 import MyClasses from './pages/MyClasses';
 import Sessions from './pages/Sessions';
+import StudentProfile from './pages/StudentProfile';
 import './App.css';
 
 function AppRoutes() {
@@ -51,6 +52,12 @@ function AppRoutes() {
       <Route path="/sessions" element={
         <ProtectedRoute requiredRole="teacher">
           <Sessions />
+        </ProtectedRoute>
+      } />
+      
+      <Route path="/students/:id" element={
+        <ProtectedRoute>
+          <StudentProfile />
         </ProtectedRoute>
       } />
       

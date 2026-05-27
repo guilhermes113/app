@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import Layout from '../components/Layout';
 import api from '../utils/api';
 import { Users, GraduationCap as Student } from '@phosphor-icons/react';
 import { toast } from 'sonner';
 
 const MyClasses = () => {
+  const navigate = useNavigate();
   const [classes, setClasses] = useState([]);
   const [selectedClass, setSelectedClass] = useState(null);
   const [students, setStudents] = useState([]);
@@ -91,11 +93,20 @@ const MyClasses = () => {
                     <div
                       key={student.id}
                       data-testid={`student-item-${student.id}`}
-                      className="flex items-center justify-between p-4 transition-colors duration-200"
+                      onClick={() => navigate(`/students/${student.id}`)}
+                      className="flex items-center justify-between p-4 transition-colors duration-200 cursor-pointer"
                       style={{
                         background: 'rgba(9, 4, 18, 0.5)',
                         border: '1px solid rgba(255, 255, 255, 0.05)',
                         borderRadius: '0'
+                      }}
+                      onMouseEnter={(e) => {
+                        e.currentTarget.style.background = 'rgba(255, 184, 0, 0.05)';
+                        e.currentTarget.style.borderColor = 'rgba(255, 184, 0, 0.3)';
+                      }}
+                      onMouseLeave={(e) => {
+                        e.currentTarget.style.background = 'rgba(9, 4, 18, 0.5)';
+                        e.currentTarget.style.borderColor = 'rgba(255, 255, 255, 0.05)';
                       }}
                     >
                       <div className="flex items-center space-x-3">

@@ -497,6 +497,136 @@ def mark_attendance(session_id):
             ''', (status, notes, session_id, student_id))
             return jsonify({'message': 'Presença atualizada com sucesso'}), 200
 
+@app.route('/api/students/<int:student_id>/profile', methods=['GET'])
+@token_required
+def get_student_profile(student_id):
+    user_role = request.current_user['role']
+    user_id = request.current_user['id']
+    
+    with get_db() as conn:
+        cursor = conn.cursor()
+        
+        # Get student data
+        cursor.execute('SELECT * FROM students WHERE id = ? AND active = 1', (student_id,))
+        student = dict_from_row(cursor.fetchone())
+        if not student:
+            return jsonify({'error': 'Aluno não encontrado'}), 404
+        
+        # If teacher, verify they have access (student must be in one of their classes)
+        if user_role == 'teacher':
+            cursor.execute('''
+                SELECT 1 FROM enrollments e
+                INNER JOIN classes c ON e.class_id = c.id
+                WHERE e.student_id = ? AND c.teacher_id = ?
+                LIMIT 1
+            ''', (student_id, user_id))
+            if not cursor.fetchone():
+                return jsonify({'error': 'Acesso negado a este aluno'}), 403
+        
+        # Get enrolled classes
+        cursor.execute('''
+            SELECT c.id, c.name, c.instrument, c.schedule, u.name as teacher_name
+            FROM enrollments e
+            INNER JOIN classes c ON e.class_id = c.id
+            LEFT JOIN users u ON c.teacher_id = u.id
+            WHERE e.student_id = ? AND c.active = 1
+        ''', (student_id,))
+        classes = [dict_from_row(row) for row in cursor.fetchall()]
+        
+        # Get attendance statistics
+        cursor.execute('''
+            SELECT 
+                COUNT(CASE WHEN status = 'present' THEN 1 END) as total_present,
+                COUNT(CASE WHEN status = 'absent' THEN 1 END) as total_absent,
+                COUNT(*) as total_classes
+            FROM attendance
+            WHERE student_id = ?
+        ''', (student_id,))
+        stats_row = cursor.fetchone()
+        total_present = stats_row[0] or 0
+        total_absent = stats_row[1] or 0
+        total = stats_row[2] or 0
+        attendance_rate = round((total_present / total * 100), 1) if total > 0 else 0
+        
+        # Get attendance history (detailed)
+        cursor.execute('''
+            SELECT a.status, a.notes as attendance_notes,
+                   cs.scheduled_date, cs.notes as session_notes,
+                   c.name as class_name, c.instrument
+            FROM attendance a
+            INNER JOIN class_sessions cs ON a.class_session_id = cs.id
+            INNER JOIN classes c ON cs.class_id = c.id
+            WHERE a.student_id = ?
+            ORDER BY cs.scheduled_date DESC
+        ''', (student_id,))
+        attendance_history = [dict_from_row(row) for row in cursor.fetchall()]
+        
+        # Get notes (performance/observations)
+        cursor.execute('''
+            SELECT sn.id, sn.note_text, sn.created_at,
+                   u.name as teacher_name,
+                   cs.scheduled_date
+            FROM student_notes sn
+            INNER JOIN users u ON sn.created_by_teacher_id = u.id
+            LEFT JOIN class_sessions cs ON sn.class_session_id = cs.id
+            WHERE sn.student_id = ?
+            ORDER BY sn.created_at DESC
+        ''', (student_id,))
+        notes = [dict_from_row(row) for row in cursor.fetchall()]
+        
+        return jsonify({
+            'student': student,
+            'classes': classes,
+            'stats': {
+                'total_present': total_present,
+                'total_absent': total_absent,
+                'total_classes': total,
+                'attendance_rate': attendance_rate
+            },
+            'attendance_history': attendance_history,
+            'notes': notes
+        }), 200
+
+@app.route('/api/students/<int:student_id>/notes', methods=['POST'])
+@token_required
+@teacher_required
+def add_note_for_student(student_id):
+    data = request.get_json()
+    note_text = data.get('note_text', '').strip()
+    teacher_id = request.current_user['id']
+    
+    if not note_text:
+        return jsonify({'error': 'Texto da anotação é obrigatório'}), 400
+    
+    with get_db() as conn:
+        cursor = conn.cursor()
+        
+        # Verify teacher has access to this student
+        cursor.execute('''
+            SELECT 1 FROM enrollments e
+            INNER JOIN classes c ON e.class_id = c.id
+            WHERE e.student_id = ? AND c.teacher_id = ?
+            LIMIT 1
+        ''', (student_id, teacher_id))
+        if not cursor.fetchone():
+            return jsonify({'error': 'Acesso negado a este aluno'}), 403
+        
+        cursor.execute('''
+            INSERT INTO student_notes (student_id, note_text, created_by_teacher_id)
+            VALUES (?, ?, ?)
+        ''', (student_id, note_text, teacher_id))
+        
+        note_id = cursor.lastrowid
+        cursor.execute('''
+            SELECT sn.*, u.name as teacher_name
+            FROM student_notes sn
+            INNER JOIN users u ON sn.created_by_teacher_id = u.id
+            WHERE sn.id = ?
+        ''', (note_id,))
+        note = dict_from_row(cursor.fetchone())
+        
+        return jsonify(note), 201
+
 @app.route('/api/teacher/students/<int:student_id>/notes', methods=['POST'])
 @token_required
 @teacher_required

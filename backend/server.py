@@ -1,89 +1,547 @@
-from fastapi import FastAPI, APIRouter
+from flask import Flask, request, jsonify
+from flask_cors import CORS
 from dotenv import load_dotenv
-from starlette.middleware.cors import CORSMiddleware
-from motor.motor_asyncio import AsyncIOMotorClient
 import os
-import logging
-from pathlib import Path
-from pydantic import BaseModel, Field, ConfigDict
-from typing import List
-import uuid
 from datetime import datetime, timezone
 
+# Load environment variables first
+load_dotenv()
 
-ROOT_DIR = Path(__file__).parent
-load_dotenv(ROOT_DIR / '.env')
+from database import get_db, init_db, dict_from_row
+from auth import hash_password, verify_password, create_token, token_required, admin_required, teacher_required
+from seed_data import seed_initial_data
 
-# MongoDB connection
-mongo_url = os.environ['MONGO_URL']
-client = AsyncIOMotorClient(mongo_url)
-db = client[os.environ['DB_NAME']]
+app = Flask(__name__)
 
-# Create the main app without a prefix
-app = FastAPI()
+# CORS configuration
+CORS(app, resources={
+    r"/api/*": {
+        "origins": os.environ.get('CORS_ORIGINS', '*').split(','),
+        "methods": ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        "allow_headers": ["Content-Type", "Authorization"],
+        "supports_credentials": True
+    }
+})
 
-# Create a router with the /api prefix
-api_router = APIRouter(prefix="/api")
+# Initialize database and seed data
+init_db()
+seed_initial_data()
 
+# ============ AUTH ROUTES ============
 
-# Define Models
-class StatusCheck(BaseModel):
-    model_config = ConfigDict(extra="ignore")  # Ignore MongoDB's _id field
+@app.route('/api/auth/login', methods=['POST'])
+def login():
+    data = request.get_json()
+    email = data.get('email', '').lower().strip()
+    password = data.get('password', '')
     
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-
-class StatusCheckCreate(BaseModel):
-    client_name: str
-
-# Add your routes to the router instead of directly to app
-@api_router.get("/")
-async def root():
-    return {"message": "Hello World"}
-
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.model_dump()
-    status_obj = StatusCheck(**status_dict)
+    if not email or not password:
+        return jsonify({'error': 'Email e senha são obrigatórios'}), 400
     
-    # Convert to dict and serialize datetime to ISO string for MongoDB
-    doc = status_obj.model_dump()
-    doc['timestamp'] = doc['timestamp'].isoformat()
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute('SELECT * FROM users WHERE email = ? AND active = 1', (email,))
+        user = dict_from_row(cursor.fetchone())
+        
+        if not user or not verify_password(password, user['password_hash']):
+            return jsonify({'error': 'Email ou senha inválidos'}), 401
+        
+        token = create_token(user['id'], user['email'], user['role'])
+        user.pop('password_hash')
+        
+        return jsonify({
+            'token': token,
+            'user': user
+        }), 200
+
+@app.route('/api/auth/me', methods=['GET'])
+@token_required
+def get_current_user():
+    return jsonify(request.current_user), 200
+
+# ============ ADMIN ROUTES - TEACHERS ============
+
+@app.route('/api/admin/teachers', methods=['GET'])
+@token_required
+@admin_required
+def get_teachers():
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute('SELECT id, email, name, role, active, created_at FROM users WHERE role = "teacher"')
+        teachers = [dict_from_row(row) for row in cursor.fetchall()]
+        return jsonify(teachers), 200
+
+@app.route('/api/admin/teachers', methods=['POST'])
+@token_required
+@admin_required
+def create_teacher():
+    data = request.get_json()
+    name = data.get('name', '').strip()
+    email = data.get('email', '').lower().strip()
+    password = data.get('password', '')
     
-    _ = await db.status_checks.insert_one(doc)
-    return status_obj
-
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks():
-    # Exclude MongoDB's _id field from the query results
-    status_checks = await db.status_checks.find({}, {"_id": 0}).to_list(1000)
+    if not all([name, email, password]):
+        return jsonify({'error': 'Nome, email e senha são obrigatórios'}), 400
     
-    # Convert ISO string timestamps back to datetime objects
-    for check in status_checks:
-        if isinstance(check['timestamp'], str):
-            check['timestamp'] = datetime.fromisoformat(check['timestamp'])
+    with get_db() as conn:
+        cursor = conn.cursor()
+        
+        # Check if email already exists
+        cursor.execute('SELECT id FROM users WHERE email = ?', (email,))
+        if cursor.fetchone():
+            return jsonify({'error': 'Email já cadastrado'}), 400
+        
+        password_hash = hash_password(password)
+        cursor.execute('''
+            INSERT INTO users (email, password_hash, name, role)
+            VALUES (?, ?, ?, ?)
+        ''', (email, password_hash, name, 'teacher'))
+        
+        teacher_id = cursor.lastrowid
+        cursor.execute('SELECT id, email, name, role, active, created_at FROM users WHERE id = ?', (teacher_id,))
+        teacher = dict_from_row(cursor.fetchone())
+        
+        return jsonify(teacher), 201
+
+@app.route('/api/admin/teachers/<int:teacher_id>', methods=['DELETE'])
+@token_required
+@admin_required
+def delete_teacher(teacher_id):
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute('UPDATE users SET active = 0 WHERE id = ? AND role = "teacher"', (teacher_id,))
+        
+        if cursor.rowcount == 0:
+            return jsonify({'error': 'Professor não encontrado'}), 404
+        
+        return jsonify({'message': 'Professor removido com sucesso'}), 200
+
+@app.route('/api/admin/teachers/<int:teacher_id>/absences', methods=['POST'])
+@token_required
+@admin_required
+def register_teacher_absence(teacher_id):
+    data = request.get_json()
+    absence_date = data.get('absence_date')
+    reason = data.get('reason', '')
     
-    return status_checks
+    if not absence_date:
+        return jsonify({'error': 'Data da ausência é obrigatória'}), 400
+    
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute('''
+            INSERT INTO teacher_absences (teacher_id, absence_date, reason)
+            VALUES (?, ?, ?)
+        ''', (teacher_id, absence_date, reason))
+        
+        return jsonify({'message': 'Ausência registrada com sucesso'}), 201
 
-# Include the router in the main app
-app.include_router(api_router)
+# ============ ADMIN ROUTES - STUDENTS ============
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_credentials=True,
-    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+@app.route('/api/admin/students', methods=['GET'])
+@token_required
+@admin_required
+def get_students():
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute('SELECT * FROM students WHERE active = 1')
+        students = [dict_from_row(row) for row in cursor.fetchall()]
+        return jsonify(students), 200
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
+@app.route('/api/admin/students', methods=['POST'])
+@token_required
+@admin_required
+def create_student():
+    data = request.get_json()
+    name = data.get('name', '').strip()
+    email = data.get('email', '').strip()
+    phone = data.get('phone', '').strip()
+    
+    if not name:
+        return jsonify({'error': 'Nome é obrigatório'}), 400
+    
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute('''
+            INSERT INTO students (name, email, phone)
+            VALUES (?, ?, ?)
+        ''', (name, email, phone))
+        
+        student_id = cursor.lastrowid
+        cursor.execute('SELECT * FROM students WHERE id = ?', (student_id,))
+        student = dict_from_row(cursor.fetchone())
+        
+        return jsonify(student), 201
 
-@app.on_event("shutdown")
-async def shutdown_db_client():
-    client.close()
+@app.route('/api/admin/students/<int:student_id>', methods=['DELETE'])
+@token_required
+@admin_required
+def delete_student(student_id):
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute('UPDATE students SET active = 0 WHERE id = ?', (student_id,))
+        
+        if cursor.rowcount == 0:
+            return jsonify({'error': 'Aluno não encontrado'}), 404
+        
+        return jsonify({'message': 'Aluno removido com sucesso'}), 200
+
+# ============ ADMIN ROUTES - CLASSES ============
+
+@app.route('/api/admin/classes', methods=['GET'])
+@token_required
+@admin_required
+def get_all_classes():
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT c.*, u.name as teacher_name
+            FROM classes c
+            LEFT JOIN users u ON c.teacher_id = u.id
+            WHERE c.active = 1
+        ''')
+        classes = [dict_from_row(row) for row in cursor.fetchall()]
+        return jsonify(classes), 200
+
+@app.route('/api/admin/classes', methods=['POST'])
+@token_required
+@admin_required
+def create_class():
+    data = request.get_json()
+    name = data.get('name', '').strip()
+    instrument = data.get('instrument', '').strip()
+    schedule = data.get('schedule', '').strip()
+    teacher_id = data.get('teacher_id')
+    
+    if not name:
+        return jsonify({'error': 'Nome da turma é obrigatório'}), 400
+    
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute('''
+            INSERT INTO classes (name, instrument, schedule, teacher_id)
+            VALUES (?, ?, ?, ?)
+        ''', (name, instrument, schedule, teacher_id))
+        
+        class_id = cursor.lastrowid
+        cursor.execute('''
+            SELECT c.*, u.name as teacher_name
+            FROM classes c
+            LEFT JOIN users u ON c.teacher_id = u.id
+            WHERE c.id = ?
+        ''', (class_id,))
+        class_data = dict_from_row(cursor.fetchone())
+        
+        return jsonify(class_data), 201
+
+@app.route('/api/admin/classes/<int:class_id>', methods=['PUT'])
+@token_required
+@admin_required
+def update_class(class_id):
+    data = request.get_json()
+    name = data.get('name', '').strip()
+    instrument = data.get('instrument', '').strip()
+    schedule = data.get('schedule', '').strip()
+    teacher_id = data.get('teacher_id')
+    
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute('''
+            UPDATE classes
+            SET name = ?, instrument = ?, schedule = ?, teacher_id = ?
+            WHERE id = ? AND active = 1
+        ''', (name, instrument, schedule, teacher_id, class_id))
+        
+        if cursor.rowcount == 0:
+            return jsonify({'error': 'Turma não encontrada'}), 404
+        
+        cursor.execute('''
+            SELECT c.*, u.name as teacher_name
+            FROM classes c
+            LEFT JOIN users u ON c.teacher_id = u.id
+            WHERE c.id = ?
+        ''', (class_id,))
+        class_data = dict_from_row(cursor.fetchone())
+        
+        return jsonify(class_data), 200
+
+@app.route('/api/admin/classes/<int:class_id>', methods=['DELETE'])
+@token_required
+@admin_required
+def delete_class(class_id):
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute('UPDATE classes SET active = 0 WHERE id = ?', (class_id,))
+        
+        if cursor.rowcount == 0:
+            return jsonify({'error': 'Turma não encontrada'}), 404
+        
+        return jsonify({'message': 'Turma removida com sucesso'}), 200
+
+@app.route('/api/admin/classes/<int:class_id>/enroll', methods=['POST'])
+@token_required
+@admin_required
+def enroll_student(class_id):
+    data = request.get_json()
+    student_id = data.get('student_id')
+    
+    if not student_id:
+        return jsonify({'error': 'ID do aluno é obrigatório'}), 400
+    
+    with get_db() as conn:
+        cursor = conn.cursor()
+        try:
+            cursor.execute('''
+                INSERT INTO enrollments (student_id, class_id)
+                VALUES (?, ?)
+            ''', (student_id, class_id))
+            return jsonify({'message': 'Aluno matriculado com sucesso'}), 201
+        except Exception as e:
+            return jsonify({'error': 'Aluno já matriculado nesta turma'}), 400
+
+@app.route('/api/admin/classes/<int:class_id>/students', methods=['GET'])
+@token_required
+@admin_required
+def get_class_students(class_id):
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT s.*, e.enrolled_at
+            FROM students s
+            INNER JOIN enrollments e ON s.id = e.student_id
+            WHERE e.class_id = ? AND s.active = 1
+        ''', (class_id,))
+        students = [dict_from_row(row) for row in cursor.fetchall()]
+        return jsonify(students), 200
+
+# ============ TEACHER ROUTES ============
+
+@app.route('/api/teacher/classes', methods=['GET'])
+@token_required
+@teacher_required
+def get_teacher_classes():
+    teacher_id = request.current_user['id']
+    
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT c.*
+            FROM classes c
+            WHERE c.teacher_id = ? AND c.active = 1
+        ''', (teacher_id,))
+        classes = [dict_from_row(row) for row in cursor.fetchall()]
+        return jsonify(classes), 200
+
+@app.route('/api/teacher/classes/<int:class_id>/students', methods=['GET'])
+@token_required
+@teacher_required
+def get_teacher_class_students(class_id):
+    teacher_id = request.current_user['id']
+    
+    with get_db() as conn:
+        cursor = conn.cursor()
+        
+        # Verify teacher owns this class
+        cursor.execute('SELECT id FROM classes WHERE id = ? AND teacher_id = ?', (class_id, teacher_id))
+        if not cursor.fetchone():
+            return jsonify({'error': 'Acesso negado a esta turma'}), 403
+        
+        cursor.execute('''
+            SELECT s.*, e.enrolled_at
+            FROM students s
+            INNER JOIN enrollments e ON s.id = e.student_id
+            WHERE e.class_id = ? AND s.active = 1
+        ''', (class_id,))
+        students = [dict_from_row(row) for row in cursor.fetchall()]
+        return jsonify(students), 200
+
+@app.route('/api/teacher/sessions', methods=['POST'])
+@token_required
+@teacher_required
+def create_session():
+    data = request.get_json()
+    class_id = data.get('class_id')
+    scheduled_date = data.get('scheduled_date')
+    notes = data.get('notes', '')
+    teacher_id = request.current_user['id']
+    
+    if not all([class_id, scheduled_date]):
+        return jsonify({'error': 'ID da turma e data são obrigatórios'}), 400
+    
+    with get_db() as conn:
+        cursor = conn.cursor()
+        
+        # Verify teacher owns this class
+        cursor.execute('SELECT id FROM classes WHERE id = ? AND teacher_id = ?', (class_id, teacher_id))
+        if not cursor.fetchone():
+            return jsonify({'error': 'Acesso negado a esta turma'}), 403
+        
+        cursor.execute('''
+            INSERT INTO class_sessions (class_id, scheduled_date, notes, created_by_teacher_id)
+            VALUES (?, ?, ?, ?)
+        ''', (class_id, scheduled_date, notes, teacher_id))
+        
+        session_id = cursor.lastrowid
+        cursor.execute('SELECT * FROM class_sessions WHERE id = ?', (session_id,))
+        session = dict_from_row(cursor.fetchone())
+        
+        return jsonify(session), 201
+
+@app.route('/api/teacher/sessions/<int:session_id>/attendance', methods=['POST'])
+@token_required
+@teacher_required
+def mark_attendance(session_id):
+    data = request.get_json()
+    student_id = data.get('student_id')
+    status = data.get('status')
+    notes = data.get('notes', '')
+    
+    if not all([student_id, status]):
+        return jsonify({'error': 'ID do aluno e status são obrigatórios'}), 400
+    
+    if status not in ['present', 'absent']:
+        return jsonify({'error': 'Status inválido'}), 400
+    
+    with get_db() as conn:
+        cursor = conn.cursor()
+        
+        try:
+            cursor.execute('''
+                INSERT INTO attendance (class_session_id, student_id, status, notes)
+                VALUES (?, ?, ?, ?)
+            ''', (session_id, student_id, status, notes))
+            return jsonify({'message': 'Presença registrada com sucesso'}), 201
+        except Exception:
+            # Update if already exists
+            cursor.execute('''
+                UPDATE attendance
+                SET status = ?, notes = ?
+                WHERE class_session_id = ? AND student_id = ?
+            ''', (status, notes, session_id, student_id))
+            return jsonify({'message': 'Presença atualizada com sucesso'}), 200
+
+@app.route('/api/teacher/students/<int:student_id>/notes', methods=['POST'])
+@token_required
+@teacher_required
+def add_student_note(student_id):
+    data = request.get_json()
+    note_text = data.get('note_text', '').strip()
+    class_session_id = data.get('class_session_id')
+    teacher_id = request.current_user['id']
+    
+    if not note_text:
+        return jsonify({'error': 'Texto da anotação é obrigatório'}), 400
+    
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute('''
+            INSERT INTO student_notes (student_id, class_session_id, note_text, created_by_teacher_id)
+            VALUES (?, ?, ?, ?)
+        ''', (student_id, class_session_id, note_text, teacher_id))
+        
+        note_id = cursor.lastrowid
+        cursor.execute('SELECT * FROM student_notes WHERE id = ?', (note_id,))
+        note = dict_from_row(cursor.fetchone())
+        
+        return jsonify(note), 201
+
+@app.route('/api/teacher/students/<int:student_id>/notes', methods=['GET'])
+@token_required
+@teacher_required
+def get_student_notes(student_id):
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT sn.*, u.name as teacher_name, cs.scheduled_date
+            FROM student_notes sn
+            INNER JOIN users u ON sn.created_by_teacher_id = u.id
+            LEFT JOIN class_sessions cs ON sn.class_session_id = cs.id
+            WHERE sn.student_id = ?
+            ORDER BY sn.created_at DESC
+        ''', (student_id,))
+        notes = [dict_from_row(row) for row in cursor.fetchall()]
+        return jsonify(notes), 200
+
+# ============ DASHBOARD ROUTES ============
+
+@app.route('/api/dashboard/stats', methods=['GET'])
+@token_required
+def get_dashboard_stats():
+    user_role = request.current_user['role']
+    user_id = request.current_user['id']
+    
+    with get_db() as conn:
+        cursor = conn.cursor()
+        
+        if user_role == 'admin':
+            # Admin sees all stats
+            cursor.execute('SELECT COUNT(*) as count FROM users WHERE role = "teacher" AND active = 1')
+            total_teachers = cursor.fetchone()[0]
+            
+            cursor.execute('SELECT COUNT(*) as count FROM students WHERE active = 1')
+            total_students = cursor.fetchone()[0]
+            
+            cursor.execute('SELECT COUNT(*) as count FROM classes WHERE active = 1')
+            total_classes = cursor.fetchone()[0]
+            
+            cursor.execute('SELECT COUNT(*) as count FROM attendance WHERE status = "present"')
+            total_presences = cursor.fetchone()[0]
+            
+            cursor.execute('SELECT COUNT(*) as count FROM attendance WHERE status = "absent"')
+            total_absences = cursor.fetchone()[0]
+            
+            return jsonify({
+                'total_teachers': total_teachers,
+                'total_students': total_students,
+                'total_classes': total_classes,
+                'total_presences': total_presences,
+                'total_absences': total_absences
+            }), 200
+        
+        else:
+            # Teacher sees only their stats
+            cursor.execute('SELECT COUNT(*) as count FROM classes WHERE teacher_id = ? AND active = 1', (user_id,))
+            my_classes = cursor.fetchone()[0]
+            
+            cursor.execute('''
+                SELECT COUNT(DISTINCT e.student_id) as count
+                FROM enrollments e
+                INNER JOIN classes c ON e.class_id = c.id
+                WHERE c.teacher_id = ? AND c.active = 1
+            ''', (user_id,))
+            my_students = cursor.fetchone()[0]
+            
+            cursor.execute('''
+                SELECT COUNT(*) as count
+                FROM attendance a
+                INNER JOIN class_sessions cs ON a.class_session_id = cs.id
+                WHERE cs.created_by_teacher_id = ? AND a.status = "present"
+            ''', (user_id,))
+            my_presences = cursor.fetchone()[0]
+            
+            cursor.execute('''
+                SELECT COUNT(*) as count
+                FROM attendance a
+                INNER JOIN class_sessions cs ON a.class_session_id = cs.id
+                WHERE cs.created_by_teacher_id = ? AND a.status = "absent"
+            ''', (user_id,))
+            my_absences = cursor.fetchone()[0]
+            
+            return jsonify({
+                'my_classes': my_classes,
+                'my_students': my_students,
+                'my_presences': my_presences,
+                'my_absences': my_absences
+            }), 200
+
+@app.route('/api/', methods=['GET'])
+def health_check():
+    return jsonify({'message': 'Sistema de Gestão Escolar - API funcionando'}), 200
+
+# ASGI wrapper for uvicorn compatibility (Flask is WSGI)
+from asgiref.wsgi import WsgiToAsgi
+flask_app = app
+app = WsgiToAsgi(flask_app)
+
+if __name__ == '__main__':
+    flask_app.run(host='0.0.0.0', port=8001, debug=True)

@@ -1,0 +1,87 @@
+{
+  "summary": "Comprehensive backend + frontend testing of Music School Management System (Flask + SQLite + React). Found 1 CRITICAL backend bug (PyJWT 2.13 sub-claim incompatibility) which I fixed to unblock all auth-protected routes. After fix, all 28 backend pytest cases pass and full frontend flow (admin + teacher) works end-to-end.",
+  "backend_issues": {
+    "critical": [
+      {
+        "endpoint": "/api/auth/* (all authenticated routes)",
+        "issue": "PyJWT 2.13.0 requires 'sub' claim to be a string but auth.py.create_token() passed integer user_id. Every /api/auth/me, /api/admin/*, /api/teacher/*, /api/dashboard/stats request returned 401 'Token inválido ou expirado'. FIXED by casting sub to str on encode and int on decode in /app/backend/auth.py.",
+        "priority": "CRITICAL"
+      }
+    ],
+    "minor": [
+      {
+        "endpoint": "GET /api/admin/teachers",
+        "issue": "Returns soft-deleted teachers too (no active=1 filter). Confirmed via test_delete_teacher - inactive teachers still appear in list. UI may need to filter client-side or backend should filter."
+      },
+      {
+        "endpoint": "POST /api/admin/classes/:id/enroll",
+        "issue": "Catches generic Exception and always returns 'Aluno já matriculado nesta turma' even when failure is for a different reason (e.g. invalid class_id or student_id). Should distinguish error types."
+      },
+      {
+        "endpoint": "POST /api/teacher/sessions/:id/attendance",
+        "issue": "No verification that the session belongs to a class owned by the requesting teacher. Any teacher with a valid session_id could mark attendance on another teacher's session."
+      },
+      {
+        "endpoint": "POST /api/teacher/students/:id/notes",
+        "issue": "No verification that the student is enrolled in a class owned by the requesting teacher. A teacher could add notes to any student."
+      },
+      {
+        "endpoint": "POST /api/admin/teachers/:id/absences",
+        "issue": "No validation that teacher_id exists/is teacher. FK constraint not enforced — orphan rows possible."
+      }
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [
+      {
+        "flow": "Logout via localStorage.clear before redirect",
+        "issue": "A 401 console error appears briefly during navigation when token is invalid but Dashboard still attempts /api/dashboard/stats call before AuthContext checkAuth completes. Cosmetic — auto-redirects to /login.",
+        "affected_selectors": []
+      }
+    ],
+    "design_issues": [
+      {
+        "screen": "Global",
+        "issues": [
+          "Dark/midnight purple theme renders correctly with good contrast on text (#F4F0FA on #090412/#1A0B2E backgrounds).",
+          "Sidebar correctly shows role-specific menus (admin: Professores/Alunos/Turmas; teacher: Minhas Turmas/Aulas).",
+          "Login page renders cleanly with proper test credentials hint."
+        ]
+      }
+    ]
+  },
+  "test_report_links": [
+    "/app/backend/tests/backend_test.py",
+    "/app/test_reports/pytest/pytest_results.xml"
+  ],
+  "action_items": [
+    "REVIEW the auth.py fix I applied (sub claim must be string under PyJWT >= 2.10). Decision: keep as-is or pin PyJWT < 2.10 in requirements.txt.",
+    "Filter inactive teachers in GET /api/admin/teachers (add WHERE active = 1) OR return only active by default with optional ?include_inactive=true.",
+    "Add ownership check in mark_attendance (verify session.class.teacher_id == current_user.id).",
+    "Add ownership check in add_student_note (teacher should only add notes for enrolled students in their classes).",
+    "Improve error handling in enroll_student to distinguish duplicate vs invalid IDs (use specific IntegrityError).",
+    "Consider rate limiting / brute force protection on /api/auth/login (currently none).",
+    "JWT_SECRET defaults to hardcoded 'dev-secret-key-change-in-production' — set a real secret via env var for production."
+  ],
+  "critical_code_review_comments": [
+    "auth.py create_token uses integer sub which is incompatible with PyJWT >= 2.10 — fixed (str(user_id) + int(payload['sub']) on lookup).",
+    "server.py is 547 lines mixing all route logic — consider splitting into blueprints (auth, admin, teacher, dashboard) for maintainability.",
+    "Database access uses synchronous sqlite3 inside a Flask app wrapped via asgiref WsgiToAsgi — workable but every request blocks the event loop. Acceptable for an MVP but won't scale.",
+    "JWT_SECRET fallback is a hardcoded string — must be required from env in production.",
+    "Teacher endpoints lack defense-in-depth: attendance/notes endpoints accept any session_id/student_id without verifying teacher ownership.",
+    "Frontend api.js (not viewed in depth) seems to attach Bearer token correctly based on observed traffic.",
+    "Inline styling everywhere in React components — Tailwind utility classes would be cleaner and the project already uses Tailwind."
+  ],
+  "updated_files": [
+    "/app/backend/auth.py (str(user_id) in create_token; int(payload['sub']) in token_required)",
+    "/app/backend/tests/backend_test.py (created)"
+  ],
+  "success_rate": {"backend": "100% (28/28 after fix)", "frontend": "100% on tested flows"},
+  "test_credentials": "/app/memory/test_credentials.md — Admin coordenador@escola.com/admin123; Maria maria.silva@escola.com/prof123; João joao.santos@escola.com/prof123. All verified working.",
+  "seed_data_creation": "Did not create persistent seed data. Tests create TEST_-prefixed records and clean them up. Server seed_data.py provides admin + 2 teachers + 3 students + 2 classes which were used as the baseline.",
+  "retest_needed": true,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Auth fix already applied. PyJWT 2.13.0 requires string sub. Backend test file at /app/backend/tests/backend_test.py uses pytest with class-level state for CRUD chains. CORS allows '*'. Server is supervised with --reload, so editing files in /app/backend triggers reload. Frontend uses REACT_APP_BACKEND_URL from /app/frontend/.env. Did not exhaustively test CRUD forms in UI (modals/inputs) — only verified pages load and navigation/RBAC/role-specific dashboards work. Recommend re-running playwright with form-filling to validate full CRUD UX after main agent addresses ownership/validation issues.",
+  "rca of the issue": "ROOT CAUSE: PyJWT 2.10.0+ enforces RFC 7519 §4.1.2 strictly — the 'sub' claim must be a string. /app/backend/auth.py.create_token() was passing integer user_id into the payload. Encoding succeeded but decoding threw jwt.exceptions.InvalidSubjectError which token_required's except InvalidTokenError caught and returned None, producing 401. REPRO: 1) POST /api/auth/login (works, returns token). 2) GET /api/auth/me with Bearer token (returns 401). MITIGATION: cast user_id to str when encoding, cast back to int(payload['sub']) when querying users table. Alternative: pin PyJWT < 2.10 in backend/requirements.txt."
+}

@@ -67,7 +67,7 @@ def get_current_user():
 def get_teachers():
     with get_db() as conn:
         cursor = conn.cursor()
-        cursor.execute('SELECT id, email, name, role, active, created_at FROM users WHERE role = "teacher"')
+        cursor.execute('SELECT id, email, name, role, active, created_at FROM users WHERE role = "teacher" AND active = 1')
         teachers = [dict_from_row(row) for row in cursor.fetchall()]
         return jsonify(teachers), 200
 

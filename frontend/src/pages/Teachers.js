@@ -1,13 +1,16 @@
 import React, { useEffect, useState } from 'react';
 import Layout from '../components/Layout';
 import api from '../utils/api';
-import { Plus, Trash, CalendarX } from '@phosphor-icons/react';
+import { Plus, Trash, Key } from '@phosphor-icons/react';
 import { toast } from 'sonner';
 
 const Teachers = () => {
   const [teachers, setTeachers] = useState([]);
   const [loading, setLoading] = useState(true);
   const [showModal, setShowModal] = useState(false);
+  const [showPasswordModal, setShowPasswordModal] = useState(false);
+  const [selectedTeacher, setSelectedTeacher] = useState(null);
+  const [newPassword, setNewPassword] = useState('');
   const [formData, setFormData] = useState({ name: '', email: '', password: '' });
 
   useEffect(() => {
@@ -47,6 +50,29 @@ const Teachers = () => {
       } catch (error) {
         toast.error('Erro ao remover professor');
       }
+    }
+  };
+
+  const openPasswordModal = (teacher) => {
+    setSelectedTeacher(teacher);
+    setNewPassword('');
+    setShowPasswordModal(true);
+  };
+
+  const handleChangePassword = async (e) => {
+    e.preventDefault();
+    if (newPassword.length < 6) {
+      toast.error('A senha deve ter no mínimo 6 caracteres');
+      return;
+    }
+    try {
+      await api.put(`/admin/teachers/${selectedTeacher.id}/password`, { password: newPassword });
+      toast.success(`Senha do professor ${selectedTeacher.name} alterada com sucesso!`);
+      setShowPasswordModal(false);
+      setNewPassword('');
+      setSelectedTeacher(null);
+    } catch (error) {
+      toast.error(error.response?.data?.error || 'Erro ao alterar senha');
     }
   };
 
@@ -114,16 +140,30 @@ const Teachers = () => {
                     </span>
                   </td>
                   <td className="p-4 text-right">
-                    <button
-                      onClick={() => handleDelete(teacher.id)}
-                      data-testid={`delete-teacher-${teacher.id}`}
-                      className="p-2 transition-colors duration-200"
-                      style={{ color: '#EF4444' }}
-                      onMouseEnter={(e) => e.currentTarget.style.background = 'rgba(239, 68, 68, 0.1)'}
-                      onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
-                    >
-                      <Trash size={18} />
-                    </button>
+                    <div className="flex items-center justify-end space-x-1">
+                      <button
+                        onClick={() => openPasswordModal(teacher)}
+                        data-testid={`change-password-teacher-${teacher.id}`}
+                        title="Alterar senha"
+                        className="p-2 transition-colors duration-200"
+                        style={{ color: '#FFB800' }}
+                        onMouseEnter={(e) => e.currentTarget.style.background = 'rgba(255, 184, 0, 0.1)'}
+                        onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
+                      >
+                        <Key size={18} />
+                      </button>
+                      <button
+                        onClick={() => handleDelete(teacher.id)}
+                        data-testid={`delete-teacher-${teacher.id}`}
+                        title="Remover professor"
+                        className="p-2 transition-colors duration-200"
+                        style={{ color: '#EF4444' }}
+                        onMouseEnter={(e) => e.currentTarget.style.background = 'rgba(239, 68, 68, 0.1)'}
+                        onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
+                      >
+                        <Trash size={18} />
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -229,6 +269,76 @@ const Teachers = () => {
                   onMouseLeave={(e) => e.target.style.background = '#FFB800'}
                 >
                   Criar
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Alterar senha do professor */}
+      {showPasswordModal && selectedTeacher && (
+        <div
+          className="fixed inset-0 flex items-center justify-center p-4 z-50"
+          style={{ background: 'rgba(0, 0, 0, 0.8)', backdropFilter: 'blur(4px)' }}
+          onClick={() => setShowPasswordModal(false)}
+        >
+          <div
+            className="w-full max-w-md p-6"
+            style={{
+              background: '#1A0B2E',
+              border: '1px solid rgba(255, 255, 255, 0.1)',
+              borderRadius: '0'
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2 className="text-2xl font-bold mb-2" style={{ color: '#F4F0FA' }}>Alterar Senha</h2>
+            <p className="text-sm mb-6" style={{ color: '#A291B5' }}>
+              Professor: <span style={{ color: '#FFB800' }}>{selectedTeacher.name}</span>
+            </p>
+            <form onSubmit={handleChangePassword} className="space-y-4">
+              <div>
+                <label className="block text-sm font-medium mb-2" style={{ color: '#F4F0FA' }}>Nova Senha</label>
+                <input
+                  type="password"
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  required
+                  minLength={6}
+                  data-testid="new-password-input"
+                  className="w-full px-4 py-3 outline-none"
+                  style={{
+                    background: '#090412',
+                    border: '1px solid rgba(255, 255, 255, 0.1)',
+                    color: '#F4F0FA',
+                    borderRadius: '0'
+                  }}
+                  placeholder="Mínimo 6 caracteres"
+                />
+              </div>
+              <div className="flex space-x-3 mt-6">
+                <button
+                  type="button"
+                  onClick={() => setShowPasswordModal(false)}
+                  className="flex-1 px-4 py-3 font-semibold transition-colors duration-200"
+                  style={{
+                    background: 'transparent',
+                    border: '1px solid rgba(255, 255, 255, 0.2)',
+                    color: '#F4F0FA',
+                    borderRadius: '0'
+                  }}
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  data-testid="submit-password-button"
+                  className="flex-1 px-4 py-3 font-semibold transition-colors duration-200"
+                  style={{ background: '#FFB800', color: '#090412', borderRadius: '0' }}
+                  onMouseEnter={(e) => e.target.style.background = '#FFC933'}
+                  onMouseLeave={(e) => e.target.style.background = '#FFB800'}
+                >
+                  Alterar Senha
                 </button>
               </div>
             </form>

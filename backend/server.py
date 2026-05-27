@@ -116,6 +116,27 @@ def delete_teacher(teacher_id):
         
         return jsonify({'message': 'Professor removido com sucesso'}), 200
 
+@app.route('/api/admin/teachers/<int:teacher_id>/password', methods=['PUT'])
+@token_required
+@admin_required
+def change_teacher_password(teacher_id):
+    data = request.get_json()
+    new_password = data.get('password', '')
+    
+    if not new_password or len(new_password) < 6:
+        return jsonify({'error': 'A senha deve ter no mínimo 6 caracteres'}), 400
+    
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute('SELECT id FROM users WHERE id = ? AND role = "teacher" AND active = 1', (teacher_id,))
+        if not cursor.fetchone():
+            return jsonify({'error': 'Professor não encontrado'}), 404
+        
+        password_hash = hash_password(new_password)
+        cursor.execute('UPDATE users SET password_hash = ? WHERE id = ?', (password_hash, teacher_id))
+        
+        return jsonify({'message': 'Senha alterada com sucesso'}), 200
+
 @app.route('/api/admin/teachers/<int:teacher_id>/absences', methods=['POST'])
 @token_required
 @admin_required
@@ -354,6 +375,62 @@ def get_teacher_class_students(class_id):
         ''', (class_id,))
         students = [dict_from_row(row) for row in cursor.fetchall()]
         return jsonify(students), 200
+
+@app.route('/api/teacher/classes/<int:class_id>/sessions', methods=['GET'])
+@token_required
+@teacher_required
+def get_class_sessions(class_id):
+    teacher_id = request.current_user['id']
+    
+    with get_db() as conn:
+        cursor = conn.cursor()
+        
+        # Verify teacher owns this class
+        cursor.execute('SELECT id FROM classes WHERE id = ? AND teacher_id = ?', (class_id, teacher_id))
+        if not cursor.fetchone():
+            return jsonify({'error': 'Acesso negado a esta turma'}), 403
+        
+        cursor.execute('''
+            SELECT cs.*,
+                   (SELECT COUNT(*) FROM attendance WHERE class_session_id = cs.id) as attendance_count
+            FROM class_sessions cs
+            WHERE cs.class_id = ?
+            ORDER BY cs.scheduled_date DESC
+        ''', (class_id,))
+        sessions = [dict_from_row(row) for row in cursor.fetchall()]
+        return jsonify(sessions), 200
+
+@app.route('/api/teacher/sessions/<int:session_id>/attendance', methods=['GET'])
+@token_required
+@teacher_required
+def get_session_attendance(session_id):
+    teacher_id = request.current_user['id']
+    
+    with get_db() as conn:
+        cursor = conn.cursor()
+        
+        # Verify teacher owns the class of this session
+        cursor.execute('''
+            SELECT cs.id FROM class_sessions cs
+            INNER JOIN classes c ON cs.class_id = c.id
+            WHERE cs.id = ? AND c.teacher_id = ?
+        ''', (session_id, teacher_id))
+        if not cursor.fetchone():
+            return jsonify({'error': 'Acesso negado a esta aula'}), 403
+        
+        # Get all students enrolled in the class with their attendance status
+        cursor.execute('''
+            SELECT s.id as student_id, s.name,
+                   a.status, a.notes as attendance_notes
+            FROM class_sessions cs
+            INNER JOIN enrollments e ON cs.class_id = e.class_id
+            INNER JOIN students s ON e.student_id = s.id
+            LEFT JOIN attendance a ON a.class_session_id = cs.id AND a.student_id = s.id
+            WHERE cs.id = ? AND s.active = 1
+            ORDER BY s.name
+        ''', (session_id,))
+        attendance = [dict_from_row(row) for row in cursor.fetchall()]
+        return jsonify(attendance), 200
 
 @app.route('/api/teacher/sessions', methods=['POST'])
 @token_required
